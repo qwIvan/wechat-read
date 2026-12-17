@@ -1,0 +1,148 @@
+from __future__ import annotations
+
+import datetime
+import struct
+from pathlib import Path
+
+import pytest
+from Crypto.Cipher import AES
+from Crypto.Util import Padding
+
+import wechat_read as wr
+
+
+def test_resolve_default_state_dir_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("WECHAT_READ_STATE_DIR", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+
+    # Neither exists -> defaults to wechat-read
+    assert wr.resolve_default_state_dir() == tmp_path / "wechat-read"
+
+    # Legacy wxextract exists -> auto fallback
+    legacy = tmp_path / "wxextract"
+    legacy.mkdir()
+    (legacy / "all_keys.json").write_text("{}", encoding="utf-8")
+    assert wr.resolve_default_state_dir() == legacy
+
+    # Preferred wechat-read exists -> takes priority over legacy
+    preferred = tmp_path / "wechat-read"
+    preferred.mkdir()
+    (preferred / "all_keys.json").write_text("{}", encoding="utf-8")
+    assert wr.resolve_default_state_dir() == preferred
+
+    # Explicit env override wins
+    custom = tmp_path / "custom-state"
+    monkeypatch.setenv("WECHAT_READ_STATE_DIR", str(custom))
+    assert wr.resolve_default_state_dir() == custom
+
+
+def test_get_db_key_missing_raises_friendly_error() -> None:
+    keys = {"contact/contact.db": b"\x11" * 32}
+    assert wr.get_db_key(keys, "contact/contact.db") == b"\x11" * 32
+    with pytest.raises(SystemExit, match="session/session.db"):
+        wr.get_db_key(keys, "session/session.db")
+
+
+def test_parse_since_ts_formats() -> None:
+    ts = wr.parse_since_ts("2026-09-01 12:30:45", None)
+    expected = int(datetime.datetime(2026, 9, 1, 12, 30, 45).timestamp())
+    assert ts == expected
+
+    ts_date = wr.parse_since_ts("2026-09-01", None)
+    assert ts_date == int(datetime.datetime(2026, 9, 1, 0, 0, 0).timestamp())
+
+    ts_time = wr.parse_since_ts("08:15", None)
+    assert ts_time == int(datetime.datetime.combine(datetime.date.today(), datetime.time(8, 15)).timestamp())
+
+    with pytest.raises(SystemExit, match="无效的 --since"):
+        wr.parse_since_ts("not-a-date", None)
+
+
+def test_parse_label_ids_protobuf() -> None:
+    # Field 30, wire type 2 => tag = (30 << 3) | 2 = 242 => varint bytes: 0xf2, 0x01
+    payload = b"1,12,345"
+    buf = bytes([0xF2, 0x01, len(payload)]) + payload
+    assert wr._parse_label_ids(buf) == [1, 12, 345]
+    assert wr._parse_label_ids(b"") == []
+    assert wr._parse_label_ids(None) == []
+
+
+def test_format_message_and_strip_prefix() -> None:
+    assert wr.format_message(1, "hello\nworld") == "hello world"
+    assert wr.format_message(3, "") == "[图片]"
+    assert wr.format_message(10000, "系统提示") == "[系统] 系统提示"
+
+    quote_xml = "<msg><appmsg><title>收到</title><refermsg><content>原消息</content></refermsg></appmsg></msg>"
+    assert wr.format_message((57 << 32) | 49, quote_xml) == "[引用: 原消息] 收到"
+
+    file_xml = "<msg><appmsg><title>report.pdf</title></appmsg></msg>"
+    assert wr.format_message((6 << 32) | 49, file_xml) == "[卡片/文件 sub=6] report.pdf"
+
+    assert wr.strip_group_sender_prefix(True, False, "wxid_abc", "wxid_abc:\nhello") == "hello"
+    assert wr.strip_group_sender_prefix(True, True, "wxid_me", "wxid_me:\nhello") == "wxid_me:\nhello"
+
+
+def test_decrypt_v2_image_roundtrip(tmp_path: Path) -> None:
+    aes_key = bytes.fromhex("00112233445566778899aabbccddeeff")
+    xor_key = 0x5A
+    plain_head = b"\x89PNG\r\n\x1a\n" + b"A" * 20
+    plain_mid = b"MIDDLE_RAW_BYTES"
+    plain_tail = b"TAIL_BYTES"
+
+    cipher = AES.new(aes_key, AES.MODE_ECB)
+    enc_head = cipher.encrypt(Padding.pad(plain_head, AES.block_size))
+    enc_tail = bytes(b ^ xor_key for b in plain_tail)
+
+    dat = wr.V2_MAGIC + struct.pack("<LL", len(plain_head), len(plain_tail)) + b"\x00" + enc_head + plain_mid + enc_tail
+    dat_file = tmp_path / "sample.dat"
+    dat_file.write_bytes(dat)
+
+    decrypted, ext = wr.decrypt_v2_image(dat_file, aes_key, xor_key)
+    assert ext == "png"
+    assert decrypted == plain_head + plain_mid + plain_tail
+
+    bad_file = tmp_path / "bad.dat"
+    bad_file.write_bytes(b"not-v2-magic")
+    with pytest.raises(ValueError, match="非 V2 图片格式"):
+        wr.decrypt_v2_image(bad_file, aes_key, xor_key)
+
+
+def test_wechat_sort_key_ordering() -> None:
+    contacts = [
+        {"remark": "", "nick_name": "999", "display": "999", "remark_quan_pin": "", "remark_pin_yin_initial": "", "quan_pin": "999", "pin_yin_initial": ""},
+        {"remark": "Bob", "nick_name": "b", "display": "Bob", "remark_quan_pin": "Bob", "remark_pin_yin_initial": "B", "quan_pin": "b", "pin_yin_initial": "B"},
+        {"remark": "Alice", "nick_name": "a", "display": "Alice", "remark_quan_pin": "Alice", "remark_pin_yin_initial": "A", "quan_pin": "a", "pin_yin_initial": "A"},
+    ]
+    ordered = [c["display"] for c in sorted(contacts, key=wr.wechat_sort_key)]
+    assert ordered == ["Alice", "Bob", "999"]
+
+
+def test_select_conversations_filters() -> None:
+    labels = {1: "VIP"}
+    contacts = {
+        "wxid_vip": {"username": "wxid_vip", "remark": "Alice", "nick_name": "A", "alias": "alice", "display": "Alice", "label_ids": [1], "relation": "friend"},
+        "wxid_plain": {"username": "wxid_plain", "remark": "", "nick_name": "Bob", "alias": "", "display": "Bob", "label_ids": [], "relation": "friend"},
+        "wxid_oneway": {"username": "wxid_oneway", "remark": "", "nick_name": "Carl", "alias": "", "display": "Carl", "label_ids": [], "relation": "one_way"},
+        "123456@chatroom": {"username": "123456@chatroom", "remark": "Product Group", "nick_name": "", "alias": "", "display": "Product Group", "label_ids": [], "relation": "group"},
+    }
+    selected = wr._select_conversations(
+        contacts,
+        labels,
+        label_names=["VIP"],
+        unlabeled=True,
+        one_way=True,
+        targets=None,
+        groups_query="product",
+    )
+    assert set(selected.keys()) == {"wxid_vip", "wxid_plain", "wxid_oneway", "123456@chatroom"}
+
+    with pytest.raises(SystemExit, match="未找到微信标签"):
+        wr._select_conversations(
+            contacts,
+            labels,
+            label_names=["Missing"],
+            unlabeled=False,
+            one_way=False,
+            targets=None,
+            groups_query=None,
+        )

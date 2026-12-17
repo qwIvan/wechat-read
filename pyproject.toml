@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wechat-read"
+version = "0.1.0"
+description = "Read-only CLI and Agent Skill for querying and exporting local Linux WeChat 4.x messages, contacts, labels, V2 images, and file attachments."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+keywords = ["wechat", "linux", "cli", "sqlcipher", "agent-skill", "export"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Utilities",
+]
+dependencies = [
+    "pycryptodome>=3.19",
+    "zstandard>=0.22",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+wechat-read = "wechat_read:main"
+
+[project.urls]
+Homepage = "https://github.com/qwIvan/wechat-read"
+Repository = "https://github.com/qwIvan/wechat-read"
+Issues = "https://github.com/qwIvan/wechat-read/issues"
+
+[tool.setuptools]
+package-dir = { "" = "scripts" }
+py-modules = ["wechat_read"]
+
+[tool.pytest.ini_options]
+pythonpath = ["scripts"]
+testpaths = ["tests"]
