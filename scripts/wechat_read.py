@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Read-only CLI for querying and exporting local Linux WeChat 4.x data.
 
-Reads locally extracted key files (default: ~/.local/share/wechat-read/, with
-automatic fallback to legacy ~/.local/share/wxextract/):
+Reads locally extracted key files (default: ~/.local/share/wxextract/, matching
+wxextract's default workspace; configurable via WECHAT_READ_STATE_DIR or
+WXE_WORKSPACE):
 - all_keys.json: SQLCipher 4 database keys and `_db_dir`
 - image_key.json: V2 image AES-128-ECB key and XOR byte (only required for image decryption)
 
@@ -62,17 +63,11 @@ def _xdg_data_home() -> Path:
 
 
 def resolve_default_state_dir() -> Path:
-    env_dir = os.environ.get("WECHAT_READ_STATE_DIR")
-    if env_dir:
-        return Path(env_dir).expanduser()
-    data_home = _xdg_data_home()
-    preferred = data_home / "wechat-read"
-    legacy = data_home / "wxextract"
-    if (preferred / "all_keys.json").is_file() or (preferred / "image_key.json").is_file():
-        return preferred
-    if (legacy / "all_keys.json").is_file() or (legacy / "image_key.json").is_file():
-        return legacy
-    return preferred
+    for env_name in ("WECHAT_READ_STATE_DIR", "WXE_WORKSPACE"):
+        env_dir = os.environ.get(env_name)
+        if env_dir:
+            return Path(env_dir).expanduser()
+    return _xdg_data_home() / "wxextract"
 
 
 DEFAULT_STATE_DIR = resolve_default_state_dir()

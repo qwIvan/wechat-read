@@ -73,11 +73,11 @@ python3 ~/.agents/skills/wechat-read/scripts/wechat_read.py --help
 
 ## 密钥准备
 
-本仓库**刻意不包含**进程内存扫描或密钥提取代码，仅专注只读查询与导出；密钥文件格式兼容 `wxextract` 及同类 Linux 微信 4.x 密钥提取工具的输出。
+本仓库**刻意不包含**进程内存扫描或密钥提取代码，仅专注只读查询与导出；密钥文件直接兼容 [wxextract](https://github.com/boujuan/extract-wechat-messages-linux)（及同类 Linux 微信 4.x 密钥提取工具）的输出。
 
-请将提取好的密钥放入 `~/.local/share/wechat-read/`（或通过 `WECHAT_READ_STATE_DIR` 指定；若旧路径 `~/.local/share/wxextract/` 存在密钥会自动兼容读取），并收紧权限（目录 `chmod 700`，密钥文件 `chmod 600`）：
+默认直接读取 `wxextract` 的官方工作目录 `~/.local/share/wxextract/`（支持通过 `WECHAT_READ_STATE_DIR`、`WXE_WORKSPACE` 或 `$XDG_DATA_HOME` 自定义），因此用 `wxextract` 提取完 `all_keys.json` 后**零配置即可开箱即用**。请确保权限收紧（目录 `chmod 700`，密钥文件 `chmod 600`）：
 
-1. **`all_keys.json`**（查询数据库必需），格式见 [examples/all_keys.example.json](examples/all_keys.example.json)：
+1. **`all_keys.json`**（查询数据库必需）— 可由 [wxextract](https://github.com/boujuan/extract-wechat-messages-linux) 提取生成，格式见 [examples/all_keys.example.json](examples/all_keys.example.json)：
    - `_db_dir`：本机微信 4.x `db_storage` 目录的绝对路径。
    - `<rel_path>.enc_key`：各 SQLCipher 4 数据库对应的 64 位十六进制密钥（如 `contact/contact.db`、`session/session.db`、`message/message_0.db`）。
 2. **`image_key.json`**（仅解密 `.dat` 图片时需要），格式见 [examples/image_key.example.json](examples/image_key.example.json)：
@@ -90,7 +90,8 @@ python3 ~/.agents/skills/wechat-read/scripts/wechat_read.py --help
 
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
-| `WECHAT_READ_STATE_DIR` | `$XDG_DATA_HOME/wechat-read`（兼容回退 `wxextract`） | 密钥与临时缓存根目录 |
+| `WECHAT_READ_STATE_DIR` | `$WXE_WORKSPACE` 或 `$XDG_DATA_HOME/wxextract` | 密钥与临时缓存根目录 |
+| `WXE_WORKSPACE` | `$XDG_DATA_HOME/wxextract` | 兼容 `wxextract` 的工作目录环境变量 |
 | `WECHAT_READ_KEYS` | `<state_dir>/all_keys.json` | 覆盖 `all_keys.json` 路径 |
 | `WECHAT_READ_IMAGE_KEY` | `<state_dir>/image_key.json` | 覆盖 `image_key.json` 路径 |
 | `WECHAT_READ_CACHE_DIR` | `<state_dir>/read_cache` | 覆盖临时明文缓存目录 |

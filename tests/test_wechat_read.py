@@ -13,24 +13,18 @@ import wechat_read as wr
 
 def test_resolve_default_state_dir_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("WECHAT_READ_STATE_DIR", raising=False)
+    monkeypatch.delenv("WXE_WORKSPACE", raising=False)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
 
-    # Neither exists -> defaults to wechat-read
-    assert wr.resolve_default_state_dir() == tmp_path / "wechat-read"
+    # Default matches wxextract workspace under XDG_DATA_HOME
+    assert wr.resolve_default_state_dir() == tmp_path / "wxextract"
 
-    # Legacy wxextract exists -> auto fallback
-    legacy = tmp_path / "wxextract"
-    legacy.mkdir()
-    (legacy / "all_keys.json").write_text("{}", encoding="utf-8")
-    assert wr.resolve_default_state_dir() == legacy
+    # WXE_WORKSPACE overrides default
+    wxe_ws = tmp_path / "wxe-custom"
+    monkeypatch.setenv("WXE_WORKSPACE", str(wxe_ws))
+    assert wr.resolve_default_state_dir() == wxe_ws
 
-    # Preferred wechat-read exists -> takes priority over legacy
-    preferred = tmp_path / "wechat-read"
-    preferred.mkdir()
-    (preferred / "all_keys.json").write_text("{}", encoding="utf-8")
-    assert wr.resolve_default_state_dir() == preferred
-
-    # Explicit env override wins
+    # Explicit WECHAT_READ_STATE_DIR wins over WXE_WORKSPACE
     custom = tmp_path / "custom-state"
     monkeypatch.setenv("WECHAT_READ_STATE_DIR", str(custom))
     assert wr.resolve_default_state_dir() == custom

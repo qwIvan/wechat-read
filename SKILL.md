@@ -20,7 +20,7 @@ description: "Read-only query and export for local Linux WeChat 4.x messages, un
 ## 前置条件与文件位置
 
 - 入口脚本：`scripts/wechat_read.py`（或已安装的 `wechat-read` CLI）
-- 凭据与临时缓存目录：默认 `~/.local/share/wechat-read/`（遵循 `$XDG_DATA_HOME`，若该目录无密钥且 `~/.local/share/wxextract/` 存在则自动兼容回退；亦可通过 `WECHAT_READ_STATE_DIR` / `WECHAT_READ_KEYS` / `WECHAT_READ_IMAGE_KEY` / `WECHAT_READ_CACHE_DIR` 覆盖）
+- 凭据与临时缓存目录：默认 `~/.local/share/wxextract/`（对齐 `wxextract` 官方默认工作目录，支持 `$XDG_DATA_HOME`、`WXE_WORKSPACE` 以及 `WECHAT_READ_STATE_DIR` / `WECHAT_READ_KEYS` / `WECHAT_READ_IMAGE_KEY` / `WECHAT_READ_CACHE_DIR` 覆盖）
   - `all_keys.json`（权限 `600`）：数据库路径 `_db_dir` 与各库 SQLCipher 4 密钥（格式见 `examples/all_keys.example.json`）
   - `image_key.json`（权限 `600`）：V2 图片 AES-128-ECB 密钥与 XOR 字节（仅解密图片时需要，格式见 `examples/image_key.example.json`）
   - `read_cache/`（权限 `700`）：临时明文 SQLite 与图片解密缓存，可随时通过 `cleanup` 清理
