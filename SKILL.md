@@ -49,11 +49,11 @@ python3 scripts/wechat_read.py recent --limit 15
 python3 scripts/wechat_read.py pinned --days 30
 python3 scripts/wechat_read.py pinned --days 30 --messages 15 --query "invoice"
 
-# 一句命令直接查最近一条活跃私聊的标签、最近 20 条消息与最近 3 张本地截图
+# 一句命令直接查最近一条活跃私聊的标签、最近 20 条消息与对应本地截图（默认自动精确解密消息中的全部图片）
 python3 scripts/wechat_read.py context --latest
 
-# 一句命令同时查多个联系人/群聊的标签、最近消息与本地截图
-python3 scripts/wechat_read.py context "<目标1>" "<目标2>" --limit 20 --images 3
+# 一句命令同时查多个联系人/群聊的标签、最近消息与对应本地截图（--images -1 为全部，0 为不解图，正数 K 为最多最近 K 张）
+python3 scripts/wechat_read.py context "<目标1>" "<目标2>" --limit 20
 ```
 
 ### 2. 查看未读会话
@@ -169,4 +169,4 @@ python3 scripts/wechat_read.py cleanup
 - **数据库 HMAC 校验失败**：通常因微信重装、重新建库、新增分片或换号导致缓存密钥失效，需重新提取更新 `all_keys.json`。
 - **匹配到多个联系人/群聊**：先运行 `contacts --query <关键词>` 或 `contacts --groups --query <关键词>` 获取唯一 `username`（如 `1234567890@chatroom`），再传给 `messages` / `images` / `export --target`。
 - **群消息发送人显示 `wxid_xxx`**：脚本已自动剥离群聊非本人消息的 `wxid:\n` 前缀；若仍显示 `wxid_xxx`，说明该群成员不在通讯录缓存中，属正常现象。
-- **图片附件与消息对齐**：`messages` 末尾列出的本地图片是会话附件目录按修改时间排序的结果，不与某条消息自动绑定；只有消息记录明确出现 `[图片]` 且时间匹配时才应视为该消息对应截图。
+- **图片附件与消息对齐**：`messages` / `context` / `inbox` 已通过 `packed_info_data` 哈希将每条 `[图片]` 消息与本地解密图片精确绑定并内联输出路径；若标注 `(本地未落盘)` 说明原图尚未下载到本地，标注 `(缺少 image_key.json 未解密)` 说明尚未配置图片密钥，标注 `(非V2格式未解密)` 说明非 V2 加密格式。

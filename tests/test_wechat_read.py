@@ -140,3 +140,46 @@ def test_select_conversations_filters() -> None:
             targets=None,
             groups_query=None,
         )
+
+
+def test_bind_message_images_and_format_line(tmp_path: Path) -> None:
+    username = "wxid_alice"
+    conv_hash = wr.hashlib.md5(username.encode()).hexdigest()
+    img_dir = tmp_path / "account" / "msg" / "attach" / conv_hash / "2026-12" / "Img"
+    img_dir.mkdir(parents=True)
+
+    aes_key = bytes.fromhex("00112233445566778899aabbccddeeff")
+    xor_key = 0x5A
+    plain_head = b"\x89PNG\r\n\x1a\n" + b"B" * 20
+    cipher = AES.new(aes_key, AES.MODE_ECB)
+    enc_head = cipher.encrypt(Padding.pad(plain_head, AES.block_size))
+    enc_tail = bytes(b ^ xor_key for b in b"TAIL")
+    dat = wr.V2_MAGIC + struct.pack("<LL", len(plain_head), 4) + b"\x00" + enc_head + enc_tail
+
+    img_hash = "a" * 32
+    (img_dir / f"{img_hash}.dat").write_bytes(dat)
+
+    cache_dir = tmp_path / "cache"
+    missing_key = tmp_path / "missing_image_key.json"
+    msgs_no_key = [
+        {"time": "2026-12-18 10:00:00", "sender": "Alice", "type": 3, "text": "[图片]", "image_hash": img_hash},
+    ]
+    assert wr._bind_message_images(tmp_path / "account", cache_dir, missing_key, username, msgs_no_key, -1) == []
+    assert msgs_no_key[0]["image"]["status"] == "no_key"
+    assert "(缺少 image_key.json 未解密)" in wr._format_msg_line(msgs_no_key[0])
+
+    key_file = tmp_path / "image_key.json"
+    key_file.write_text('{"aes_key_hex": "00112233445566778899aabbccddeeff", "xor_key": 90}', encoding="utf-8")
+    msgs = [
+        {"time": "2026-12-18 10:00:00", "sender": "Alice", "type": 3, "text": "[图片]", "image_hash": img_hash},
+        {"time": "2026-12-18 10:01:00", "sender": "Alice", "type": 3, "text": "[图片]", "image_hash": "b" * 32},
+        {"time": "2026-12-18 10:02:00", "sender": "Alice", "type": 3, "text": "[图片]"},
+    ]
+    resolved = wr._bind_message_images(tmp_path / "account", cache_dir, key_file, username, msgs, -1)
+    assert len(resolved) == 1
+    assert msgs[0]["image"]["status"] == "ok"
+    assert msgs[1]["image"]["status"] == "missing"
+    assert msgs[2]["image"]["status"] == "unlinked"
+    assert " -> " in wr._format_msg_line(msgs[0])
+    assert "(本地未落盘)" in wr._format_msg_line(msgs[1])
+

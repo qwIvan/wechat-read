@@ -798,36 +798,43 @@ def _fetch_messages(
             name2id = {r[0]: r[1] for r in conn.execute("SELECT rowid, user_name FROM Name2Id").fetchall()}
             cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
             ct_col = "WCDB_CT_message_content" if "WCDB_CT_message_content" in cols else "0"
+            packed_col = "packed_info_data" if "packed_info_data" in cols else "NULL"
             if limit > 0:
                 rows = conn.execute(
-                    f"SELECT local_id, create_time, real_sender_id, local_type, message_content, {ct_col} "
+                    f"SELECT local_id, create_time, real_sender_id, local_type, message_content, {ct_col}, {packed_col} "
                     f"FROM {table_name} WHERE create_time >= ? ORDER BY create_time DESC, local_id DESC LIMIT ?",
                     (since_ts, limit),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    f"SELECT local_id, create_time, real_sender_id, local_type, message_content, {ct_col} "
+                    f"SELECT local_id, create_time, real_sender_id, local_type, message_content, {ct_col}, {packed_col} "
                     f"FROM {table_name} WHERE create_time >= ? ORDER BY create_time DESC, local_id DESC",
                     (since_ts,),
                 ).fetchall()
         finally:
             conn.close()
 
-        for lid, ts, sid, ltype, content, ct in rows:
+        for lid, ts, sid, ltype, content, ct, packed in rows:
             sender_u = name2id.get(sid, "")
             is_me = sender_u == my_wxid or sender_u.startswith(my_prefix)
             sender_label = "我" if is_me else (
                 str(contacts[sender_u]["display"]) if sender_u in contacts else (sender_u or str(contact["display"]))
             )
             txt = strip_group_sender_prefix(is_group, is_me, sender_u, decompress_content(content, ct))
-            collected.append({
+            msg_item: dict[str, object] = {
                 "local_id": lid,
                 "timestamp": ts,
                 "time": datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S"),
                 "sender": sender_label,
                 "is_me": is_me,
+                "type": ltype & 0xFFFFFFFF,
                 "text": format_message(ltype, txt),
-            })
+            }
+            if (ltype & 0xFFFFFFFF) == 3 and isinstance(packed, (bytes, bytearray)):
+                m_hash = re.search(rb"[0-9a-f]{32}", packed)
+                if m_hash:
+                    msg_item["image_hash"] = m_hash.group(0).decode("ascii")
+            collected.append(msg_item)
         if limit > 0 and len(collected) >= limit:
             break
 
@@ -918,29 +925,12 @@ def cmd_files(args: argparse.Namespace) -> None:
         print(f"[{item['time']}] {item['filename']} | {state} | {item['path']}")
 
 
-def _decrypt_recent_images(
-    account_dir: Path,
-    cache_dir: Path,
-    image_key_file: Path,
-    username: str,
-    limit: int,
-    out_dir_opt: str | None = None,
-    allow_empty: bool = False,
-) -> list[dict[str, object]]:
+def _index_conv_image_dats(account_dir: Path, username: str) -> tuple[str, dict[str, dict[str, Path]], list[str]]:
     conv_hash = hashlib.md5(username.encode()).hexdigest()
     attach_dir = account_dir / "msg" / "attach" / conv_hash
     if not attach_dir.is_dir():
-        if allow_empty:
-            return []
-        raise SystemExit(f"该联系人暂无本地图片目录: {attach_dir}")
-
+        return conv_hash, {}, []
     all_dats = sorted(attach_dir.rglob("Img/*.dat"), key=lambda p: -p.stat().st_mtime)
-    if not all_dats:
-        if allow_empty:
-            return []
-        raise SystemExit(f"该联系人目录中未找到 .dat 图片: {attach_dir}")
-
-    aes_key, xor_key = load_image_key(image_key_file)
     by_base: dict[str, dict[str, Path]] = {}
     order: list[str] = []
     for p in all_dats:
@@ -952,36 +942,139 @@ def _decrypt_recent_images(
             order.append(base)
         slot = "thumb" if is_thumb else ("high" if stem.endswith("_h") else "full")
         by_base[base].setdefault(slot, p)
+    return conv_hash, by_base, order
 
+
+def _decrypt_one_image(
+    variants: dict[str, Path],
+    base: str,
+    aes_key: bytes,
+    xor_key: int,
+    out_dir: Path,
+    *,
+    allow_empty: bool = False,
+) -> dict[str, object] | None:
+    primary = variants.get("high") or variants.get("full") or variants.get("thumb")
+    if primary is None:
+        return None
+    try:
+        data, ext = decrypt_v2_image(primary, aes_key, xor_key)
+        used = primary
+        if ext == "hevc" and "thumb" in variants:
+            data, ext = decrypt_v2_image(variants["thumb"], aes_key, xor_key)
+            used = variants["thumb"]
+    except ValueError:
+        if allow_empty:
+            return None
+        raise
+    mtime_ts = used.stat().st_mtime
+    mtime_compact = datetime.datetime.fromtimestamp(mtime_ts).strftime("%Y%m%d_%H%M%S")
+    out_file = out_dir / f"{mtime_compact}_{base[:8]}.{ext}"
+    if not out_file.is_file() or out_file.stat().st_size != len(data):
+        out_file.write_bytes(data)
+        out_file.chmod(0o600)
+    return {
+        "path": str(out_file),
+        "ext": ext,
+        "bytes": len(data),
+        "mtime": datetime.datetime.fromtimestamp(mtime_ts).strftime("%Y-%m-%d %H:%M:%S"),
+        "source": used.name,
+        "hash": base,
+    }
+
+
+def _bind_message_images(
+    account_dir: Path,
+    cache_dir: Path,
+    image_key_file: Path,
+    username: str,
+    messages: list[dict[str, object]],
+    limit: int = -1,
+) -> list[dict[str, object]]:
+    """Bind each [图片] message to its exact local decrypted image via packed_info_data hash.
+
+    limit < 0: decrypt all [图片] messages; limit == 0: skip; limit > 0: decrypt latest K [图片] messages.
+    """
+    if limit == 0:
+        return []
+    img_msgs = [m for m in messages if m.get("type") == 3 or "[图片]" in str(m.get("text", ""))]
+    if not img_msgs:
+        return []
+    targets = img_msgs[-limit:] if limit > 0 else img_msgs
+    conv_hash, by_base, _ = _index_conv_image_dats(account_dir, username)
+    out_dir = cache_dir / "images" / conv_hash
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.chmod(0o700)
+
+    aes_key: bytes | None = None
+    xor_key: int = 0
+    resolved: list[dict[str, object]] = []
+    for msg in targets:
+        img_hash = str(msg.get("image_hash") or "")
+        if not img_hash:
+            msg["image"] = {"status": "unlinked"}
+            continue
+        variants = by_base.get(img_hash)
+        if not variants:
+            msg["image"] = {"status": "missing", "hash": img_hash}
+            continue
+        if aes_key is None:
+            if not image_key_file.is_file():
+                msg["image"] = {"status": "no_key", "hash": img_hash}
+                continue
+            aes_key, xor_key = load_image_key(image_key_file)
+        info = _decrypt_one_image(variants, img_hash, aes_key, xor_key, out_dir, allow_empty=True)
+        if info is None:
+            msg["image"] = {"status": "unsupported", "hash": img_hash}
+            continue
+        info["status"] = "ok"
+        msg["image"] = info
+        resolved.append(info)
+    return resolved
+
+
+def _format_msg_line(msg: dict[str, object]) -> str:
+    line = f"[{msg['time']}] {msg['sender']}: {msg['text']}"
+    img = msg.get("image")
+    if isinstance(img, dict):
+        st = img.get("status")
+        if st == "ok":
+            line += f" -> {img['path']} ({img['ext']}, {img['bytes']} bytes, src={img['source']})"
+        elif st == "missing":
+            line += " (本地未落盘)"
+        elif st == "unsupported":
+            line += " (非V2格式未解密)"
+        elif st == "no_key":
+            line += " (缺少 image_key.json 未解密)"
+    return line
+
+
+def _decrypt_recent_images(
+    account_dir: Path,
+    cache_dir: Path,
+    image_key_file: Path,
+    username: str,
+    limit: int,
+    out_dir_opt: str | None = None,
+    allow_empty: bool = False,
+) -> list[dict[str, object]]:
+    conv_hash, by_base, order = _index_conv_image_dats(account_dir, username)
+    if not order:
+        attach_dir = account_dir / "msg" / "attach" / conv_hash
+        if allow_empty:
+            return []
+        raise SystemExit(f"该联系人目录中未找到 .dat 图片: {attach_dir}")
+
+    aes_key, xor_key = load_image_key(image_key_file)
     out_dir = Path(out_dir_opt) if out_dir_opt else (cache_dir / "images" / conv_hash)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_dir.chmod(0o700)
 
     results = []
     for base in order[:limit]:
-        variants = by_base[base]
-        primary = variants.get("high") or variants.get("full") or variants.get("thumb")
-        try:
-            data, ext = decrypt_v2_image(primary, aes_key, xor_key)
-            used = primary
-            if ext == "hevc" and "thumb" in variants:
-                data, ext = decrypt_v2_image(variants["thumb"], aes_key, xor_key)
-                used = variants["thumb"]
-        except ValueError:
-            if allow_empty:
-                continue
-            raise
-        mtime = datetime.datetime.fromtimestamp(used.stat().st_mtime).strftime("%Y%m%d_%H%M%S")
-        out_file = out_dir / f"{mtime}_{base[:8]}.{ext}"
-        out_file.write_bytes(data)
-        out_file.chmod(0o600)
-        results.append({
-            "path": str(out_file),
-            "ext": ext,
-            "bytes": len(data),
-            "mtime": datetime.datetime.fromtimestamp(used.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
-            "source": used.name,
-        })
+        info = _decrypt_one_image(by_base[base], base, aes_key, xor_key, out_dir, allow_empty=allow_empty)
+        if info is not None:
+            results.append(info)
     return results
 
 
@@ -1015,10 +1108,9 @@ def cmd_messages(args: argparse.Namespace) -> None:
     files = _fetch_files(db_dir, account_dir, enc_keys, args.cache_dir, contact, args.limit) if args.attachments else []
     images = []
     media = []
-    if args.attachments and any("[图片]" in str(item["text"]) for item in collected):
-        images = _decrypt_recent_images(account_dir, args.cache_dir, args.image_key, str(contact["username"]), args.images, allow_empty=True)
     if args.attachments:
-        media = _list_local_media(account_dir, str(contact["username"]), args.images)
+        images = _bind_message_images(account_dir, args.cache_dir, args.image_key, str(contact["username"]), collected, args.images)
+        media = _list_local_media(account_dir, str(contact["username"]), args.images if args.images > 0 else 5)
 
     if args.json:
         print(json.dumps({"contact": contact, "messages": collected, "attachments": {"files": files, "images": images, "media": media}}, ensure_ascii=False, indent=2))
@@ -1026,11 +1118,9 @@ def cmd_messages(args: argparse.Namespace) -> None:
 
     print(f"=== {contact['display']} ({contact['username']}) 共 {len(collected)} 条 ===")
     for item in collected:
-        print(f"[{item['time']}] {item['sender']}: {item['text']}")
+        print(_format_msg_line(item))
     for item in files:
         print(f"[文件] {item['filename']} | {item['path']}")
-    for item in images:
-        print(f"[图片] {item['path']}")
     for item in media:
         print(f"[{item['category']}] {item['path']}")
 
@@ -1060,13 +1150,7 @@ def cmd_context(args: argparse.Namespace) -> None:
     results = []
     for contact in targets:
         collected = _fetch_messages(db_dir, my_wxid, enc_keys, args.cache_dir, contacts, contact, args.limit, since_ts)
-        imgs = (
-            _decrypt_recent_images(
-                account_dir, args.cache_dir, args.image_key, str(contact["username"]), args.images, allow_empty=True
-            )
-            if args.images > 0
-            else []
-        )
+        imgs = _bind_message_images(account_dir, args.cache_dir, args.image_key, str(contact["username"]), collected, args.images)
         lbl_names = [labels[lid] for lid in contact.get("label_ids", []) if lid in labels]
         results.append({
             "contact": {**contact, "labels": lbl_names},
@@ -1085,15 +1169,10 @@ def cmd_context(args: argparse.Namespace) -> None:
         contact = res["contact"]
         lbl_names = contact["labels"]
         collected = res["messages"]
-        imgs = res["images"]
         lbl_part = f" | 标签={','.join(lbl_names)}" if lbl_names else ""
         print(f"=== {contact['display']} ({contact['username']}){lbl_part} 最近 {len(collected)} 条 ===")
         for item in collected:
-            print(f"[{item['time']}] {item['sender']}: {item['text']}")
-        if imgs:
-            print(f"\n--- 最近 {len(imgs)} 张本地图片 ---")
-            for r in imgs:
-                print(f"[{r['mtime']}] {r['path']} ({r['ext']}, {r['bytes']} bytes, src={r['source']})")
+            print(_format_msg_line(item))
 
 
 def _select_conversations(
@@ -1510,12 +1589,7 @@ def cmd_inbox(args: argparse.Namespace) -> None:
         if not args.all and not pending:
             continue
 
-        has_image = any("[图片]" in str(msg["text"]) for msg in msgs)
-        imgs = (
-            _decrypt_recent_images(account_dir, args.cache_dir, args.image_key, u, args.images, allow_empty=True)
-            if args.images > 0 and has_image
-            else []
-        )
+        imgs = _bind_message_images(account_dir, args.cache_dir, args.image_key, u, msgs, args.images)
         lbl_names = [labels[lid] for lid in lids if lid in labels]
         matched_items.append({
             "username": u,
@@ -1541,11 +1615,7 @@ def cmd_inbox(args: argparse.Namespace) -> None:
         tag_str = ",".join(it["labels"]) if it["labels"] else ("群聊" if it["is_group"] else "新加好友")
         print(f"\n=== {idx}. [{status}] {it['name']} ({it['username']}) | {tag_str} | 最新 {it['time']} ===")
         for msg in it["messages"]:
-            print(f"[{msg['time']}] {msg['sender']}: {msg['text']}")
-        if it["images"]:
-            print(f"--- 最近 {len(it['images'])} 张本地图片 ---")
-            for r in it["images"]:
-                print(f"[{r['mtime']}] {r['path']} ({r['ext']}, {r['bytes']} bytes, src={r['source']})")
+            print(_format_msg_line(msg))
 
 
 def cmd_cleanup(args: argparse.Namespace) -> None:
@@ -1591,7 +1661,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ctx.add_argument("--latest", action="store_true", help="自动查询最近一条活跃私聊（加 --include-groups 含群聊）")
     p_ctx.add_argument("--include-groups", action="store_true", help="配合 --latest 时包含群聊")
     p_ctx.add_argument("--limit", type=int, default=20, help="返回最近 N 条消息（默认 20，0 表示不限）")
-    p_ctx.add_argument("--images", type=int, default=3, help="同时解密最近 M 张图片（默认 3，0 表示不解图）")
+    p_ctx.add_argument("--images", type=int, default=-1, help="精确解密消息中关联的本地图片（默认 -1 表示全部，0 表示不解图，正数表示最多最近 K 张）")
     p_ctx.add_argument("--since", help="起始日期 YYYY-MM-DD（含）")
     p_ctx.add_argument("--json", action="store_true", help="输出 JSON")
     p_ctx.set_defaults(func=cmd_context)
@@ -1619,7 +1689,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_msg.add_argument("--limit", type=int, default=20, help="返回最近 N 条消息（默认 20，0 表示不限）")
     p_msg.add_argument("--since", help="起始日期 YYYY-MM-DD（含）")
     p_msg.add_argument("--json", action="store_true", help="输出 JSON")
-    p_msg.add_argument("--images", type=int, default=3, help="自动解密最近 N 张图片（默认 3）")
+    p_msg.add_argument("--images", type=int, default=-1, help="精确解密消息中关联的本地图片（默认 -1 表示全部，0 表示不解图，正数表示最多最近 K 张）")
     p_msg.add_argument("--no-attachments", "--text-only", dest="attachments", action="store_false", help="只输出纯文本消息，不附带本地附件")
     p_msg.set_defaults(attachments=True)
     p_msg.set_defaults(func=cmd_messages)
@@ -1672,7 +1742,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inbox.add_argument("--minutes", type=int, help="扫描最近 N 分钟活跃会话（优先于 --days）")
     p_inbox.add_argument("--since", help="起始时间点（优先于 --minutes/--days，支持 HH:MM、YYYY-MM-DD 或 YYYY-MM-DD HH:MM[:SS]）")
     p_inbox.add_argument("--messages", type=int, default=10, help="每个会话附带最近 M 条消息（默认 10）")
-    p_inbox.add_argument("--images", type=int, default=2, help="会话含图片时顺手解密最近 K 张图（默认 2，0 表示不解图）")
+    p_inbox.add_argument("--images", type=int, default=-1, help="精确解密消息中关联的本地图片（默认 -1 表示全部，0 表示不解图，正数表示最多最近 K 张）")
     p_inbox.add_argument("--all", action="store_true", help="输出范围内全部匹配会话（默认仅输出未读或已读未回）")
     p_inbox.add_argument("--json", action="store_true", help="输出 JSON")
     p_inbox.set_defaults(func=cmd_inbox)
