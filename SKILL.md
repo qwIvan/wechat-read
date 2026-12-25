@@ -1,6 +1,6 @@
 ---
 name: wechat-read
-description: "Read-only query and export for local Linux WeChat 4.x messages, unread chats, contacts, labels, groups, V2 encrypted images, and locally cached file attachments via scripts/wechat_read.py (or the wechat-read CLI). Use when checking unread WeChat messages, reading direct or group chat history, locating DOCX/PDF/other file attachments, decrypting chat screenshots, listing contact labels, or exporting chat logs to JSONL."
+description: "Read-only query and export for local Linux WeChat 4.x messages, unread chats, contacts, labels, groups, V2 encrypted images, stickers/emoticons, and locally cached file attachments via scripts/wechat_read.py (or the wechat-read CLI). Use when checking unread WeChat messages, reading direct or group chat history, locating DOCX/PDF/other file attachments, decrypting chat screenshots, viewing sticker/emoticon images, listing contact labels, or exporting chat logs to JSONL."
 ---
 
 # Linux WeChat 4.x Read-Only Query & Export (`wechat-read`)
@@ -52,7 +52,7 @@ python3 scripts/wechat_read.py pinned --days 30 --messages 15 --query "invoice"
 # 一句命令直接查最近一条活跃私聊的标签、最近 20 条消息与对应本地截图（默认自动精确解密消息中的全部图片）
 python3 scripts/wechat_read.py context --latest
 
-# 一句命令同时查多个联系人/群聊的标签、最近消息与对应本地截图（--images -1 为全部，0 为不解图，正数 K 为最多最近 K 张）
+# 一句命令同时查多个联系人/群聊的标签、最近消息与对应本地截图/表情包（--images / --stickers 均支持 -1 全部、0 关闭、正数 K 最近 K 个）
 python3 scripts/wechat_read.py context "<目标1>" "<目标2>" --limit 20
 ```
 
@@ -106,14 +106,20 @@ python3 scripts/wechat_read.py search "release notes" --label "VIP" --groups-que
 python3 scripts/wechat_read.py search "meeting" --unlabeled --one-way --days 180 --limit 20
 ```
 
-### 5. 解密联系人本地截图
+### 5. 解密联系人本地截图与查看表情包贴图
 
 ```bash
 # 解密最近 3 张图（若原图为 wxgf/HEVC，自动回退同目录 _t.dat 缩略图 JPEG）
 python3 scripts/wechat_read.py images "<备注/昵称/username>" --limit 3
+
+# 查看并下载/缓存最近 5 个表情包贴图（结合 emoticon.db 释义与 CDN/加密链接，缓存至 read_cache/stickers/）
+python3 scripts/wechat_read.py stickers "<备注/昵称/username>" --limit 5
+
+# 仅查本地缓存与 emoticon.db 释义，不联网下载
+python3 scripts/wechat_read.py stickers "<备注/昵称/username>" --limit 5 --no-download
 ```
 
-解密后会输出本地图片路径（默认在 `<state_dir>/read_cache/images/`），可直接读取查看内容。
+解密/下载后会输出本地图片路径（分别在 `<state_dir>/read_cache/images/` 与 `<state_dir>/read_cache/stickers/`），可直接读取查看内容。若在无网络沙箱中运行，未命中本地缓存的表情包会自动提示 `(表情包下载失败，可能无网络)`，需在允许联网的环境中执行下载。
 
 ### 6. 定位本地文件附件
 

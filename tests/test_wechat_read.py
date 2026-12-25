@@ -183,3 +183,100 @@ def test_bind_message_images_and_format_line(tmp_path: Path) -> None:
     assert " -> " in wr._format_msg_line(msgs[0])
     assert "(本地未落盘)" in wr._format_msg_line(msgs[1])
 
+
+def test_parse_emoji_xml_and_decrypt_encrypted_sticker() -> None:
+    xml = (
+        '<msg><emoji md5="347232321FADAC102DFA50428011AE5A" '
+        'cdnurl="http://example.com/a?x=1&amp;y=2" '
+        'encrypturl="http://example.com/enc" '
+        'aeskey="00112233445566778899AABBCCDDEEFF" '
+        'desc="转人工" /></msg>'
+    )
+    meta = wr._parse_emoji_xml(xml)
+    assert meta["md5"] == "347232321fadac102dfa50428011ae5a"
+    assert meta["cdnurl"] == "http://example.com/a?x=1&y=2"
+    assert meta["aeskey"] == "00112233445566778899aabbccddeeff"
+    assert meta["desc"] == "转人工"
+
+    # Malformed XML falls back to regex parsing
+    broken = '<emoji md5="ABCDEF0123456789ABCDEF0123456789" cdnurl="http://x/1&amp;2">'
+    meta2 = wr._parse_emoji_xml(broken)
+    assert meta2["md5"] == "abcdef0123456789abcdef0123456789"
+    assert meta2["cdnurl"] == "http://x/1&2"
+
+    # AES-128-CBC encrypted sticker roundtrip
+    aes_hex = "00112233445566778899aabbccddeeff"
+    key = bytes.fromhex(aes_hex)
+    plain = b"\x89PNG\r\n\x1a\n" + b"STICKER_PAYLOAD"
+    enc = AES.new(key, AES.MODE_CBC, key).encrypt(Padding.pad(plain, AES.block_size))
+    assert wr._decrypt_encrypted_sticker(enc, aes_hex) == plain
+
+
+def test_bind_message_stickers_and_format_line(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache_dir = tmp_path / "cache"
+    stickers_dir = cache_dir / "stickers"
+    stickers_dir.mkdir(parents=True)
+
+    # 1. Pre-cached sticker
+    md5_cached = "1" * 32
+    cached_gif = stickers_dir / f"{md5_cached}.gif"
+    cached_gif.write_bytes(b"GIF89a\x01\x00\x01\x00")
+
+    # 2. Downloaded via cdnurl
+    md5_cdn = "2" * 32
+    # 3. Downloaded via encrypturl + aeskey
+    md5_enc = "3" * 32
+    aes_hex = "00112233445566778899aabbccddeeff"
+    key = bytes.fromhex(aes_hex)
+    plain_png = b"\x89PNG\r\n\x1a\n" + b"PNGDATA"
+    enc_blob = AES.new(key, AES.MODE_CBC, key).encrypt(Padding.pad(plain_png, AES.block_size))
+
+    # 4. Missing URL
+    md5_nourl = "4" * 32
+
+    def fake_fetch(url: str, timeout: float = 6.0) -> bytes:
+        if "cdn" in url:
+            return b"GIF89aFAKEGIF"
+        if "enc" in url:
+            return enc_blob
+        raise OSError("unexpected url")
+
+    monkeypatch.setattr(wr, "_fetch_url_bytes", fake_fetch)
+
+    msgs = [
+        {"time": "2026-12-25 13:13:37", "sender": "Alice", "type": 47, "text": "[表情包]", "sticker_md5": md5_cached, "_sticker_meta": {"md5": md5_cached, "desc": "转人工"}},
+        {"time": "2026-12-25 13:13:38", "sender": "Alice", "type": 47, "text": "[表情包]", "sticker_md5": md5_cdn, "_sticker_meta": {"md5": md5_cdn, "cdnurl": "http://example.com/cdn"}},
+        {"time": "2026-12-25 13:13:39", "sender": "Alice", "type": 47, "text": "[表情包]", "sticker_md5": md5_enc, "_sticker_meta": {"md5": md5_enc, "encrypturl": "http://example.com/enc", "aeskey": aes_hex}},
+        {"time": "2026-12-25 13:13:40", "sender": "Alice", "type": 47, "text": "[表情包]", "sticker_md5": md5_nourl, "_sticker_meta": {"md5": md5_nourl}},
+    ]
+    resolved = wr._bind_message_stickers(tmp_path, {}, cache_dir, msgs, -1)
+    assert len(resolved) == 3
+    assert all("_sticker_meta" not in m for m in msgs)
+
+    assert msgs[0]["sticker"]["status"] == "ok"
+    assert msgs[0]["sticker"]["cached"] is True
+    assert msgs[0]["sticker"]["caption"] == "转人工"
+    line0 = wr._format_msg_line(msgs[0])
+    assert "[转人工]" in line0 and str(cached_gif) in line0
+
+    assert msgs[1]["sticker"]["status"] == "ok"
+    assert msgs[1]["sticker"]["ext"] == "gif"
+    assert Path(msgs[1]["sticker"]["path"]).read_bytes() == b"GIF89aFAKEGIF"
+
+    assert msgs[2]["sticker"]["status"] == "ok"
+    assert msgs[2]["sticker"]["ext"] == "png"
+    assert Path(msgs[2]["sticker"]["path"]).read_bytes() == plain_png
+
+    assert msgs[3]["sticker"]["status"] == "no_url"
+    assert "(无表情包下载链接)" in wr._format_msg_line(msgs[3])
+
+    # Offline / download=False mode
+    md5_off = "5" * 32
+    msgs_off = [
+        {"time": "2026-12-25 13:14:00", "sender": "Alice", "type": 47, "text": "[表情包]", "sticker_md5": md5_off, "_sticker_meta": {"md5": md5_off, "cdnurl": "http://example.com/cdn"}},
+    ]
+    assert wr._bind_message_stickers(tmp_path, {}, cache_dir, msgs_off, -1, download=False) == []
+    assert msgs_off[0]["sticker"]["status"] == "not_downloaded"
+    assert "(表情包未下载)" in wr._format_msg_line(msgs_off[0])
+
+

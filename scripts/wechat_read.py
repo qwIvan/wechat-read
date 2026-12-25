@@ -21,10 +21,13 @@ import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import struct
 import sys
 import time
+import urllib.error
+import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -771,6 +774,8 @@ def _fetch_messages(
     contact: dict[str, object],
     limit: int,
     since_ts: int,
+    *,
+    include_sticker_meta: bool = False,
 ) -> list[dict[str, object]]:
     username = str(contact["username"])
     is_group = "@chatroom" in username
@@ -834,6 +839,12 @@ def _fetch_messages(
                 m_hash = re.search(rb"[0-9a-f]{32}", packed)
                 if m_hash:
                     msg_item["image_hash"] = m_hash.group(0).decode("ascii")
+            elif (ltype & 0xFFFFFFFF) == 47:
+                s_meta = _parse_emoji_xml(txt)
+                if s_meta.get("md5"):
+                    msg_item["sticker_md5"] = s_meta["md5"]
+                if include_sticker_meta and s_meta:
+                    msg_item["_sticker_meta"] = s_meta
             collected.append(msg_item)
         if limit > 0 and len(collected) >= limit:
             break
@@ -1033,6 +1044,260 @@ def _bind_message_images(
     return resolved
 
 
+def _parse_emoji_xml(xml_text: str) -> dict[str, str]:
+    """Extract sticker/emoticon attributes from a type=47 <msg><emoji .../></msg> payload."""
+    if not xml_text:
+        return {}
+    elem: ET.Element | None = None
+    try:
+        root = ET.fromstring(xml_text)
+        elem = root if root.tag == "emoji" else root.find(".//emoji")
+    except ET.ParseError:
+        elem = None
+
+    attrs: dict[str, str] = {}
+    if elem is not None:
+        for key in ("md5", "cdnurl", "encrypturl", "aeskey", "thumburl", "productid", "desc", "attachedtext", "width", "height"):
+            val = (elem.attrib.get(key) or "").strip()
+            if val:
+                attrs[key] = val
+    else:
+        for key in ("md5", "cdnurl", "encrypturl", "aeskey", "thumburl", "productid", "desc", "attachedtext"):
+            m = re.search(rf'{key}="([^"]*)"', xml_text)
+            if m and m.group(1).strip():
+                attrs[key] = m.group(1).strip().replace("&amp;", "&")
+
+    if "md5" in attrs:
+        attrs["md5"] = attrs["md5"].lower()
+    if "aeskey" in attrs:
+        attrs["aeskey"] = attrs["aeskey"].lower()
+    return attrs
+
+
+def _load_emoticon_index(db_dir: Path, enc_keys: dict[str, bytes], cache_dir: Path) -> dict[str, dict[str, str]]:
+    """Load offline sticker captions, package names, and fallback URLs from emoticon/emoticon.db."""
+    if "emoticon/emoticon.db" not in enc_keys:
+        return {}
+    try:
+        edb = decrypt_db_cached(db_dir, "emoticon/emoticon.db", enc_keys["emoticon/emoticon.db"], cache_dir)
+    except Exception:
+        return {}
+
+    index: dict[str, dict[str, str]] = {}
+    conn = sqlite3.connect(str(edb))
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        packages: dict[str, str] = {}
+        if "kStoreEmoticonPackageTable" in tables:
+            for pid, pname in conn.execute("SELECT package_id_, package_name_ FROM kStoreEmoticonPackageTable"):
+                if pid and pname:
+                    packages[str(pid)] = str(pname).strip()
+
+        if "kStoreEmoticonCaptionsTable" in tables:
+            lang_rank = {"zh_cn": 0, "zh_hans": 1, "default": 2, "zh_tw": 3, "zh_hk": 4}
+            best_rank: dict[str, int] = {}
+            for pid, md5_val, lang, caption in conn.execute(
+                "SELECT package_id_, md5_, language_, caption_ FROM kStoreEmoticonCaptionsTable"
+            ):
+                md5 = str(md5_val or "").strip().lower()
+                if not md5:
+                    continue
+                entry = index.setdefault(md5, {})
+                if pid and str(pid) in packages and "package" not in entry:
+                    entry["package"] = packages[str(pid)]
+                cap = str(caption or "").strip()
+                if cap:
+                    rk = lang_rank.get(str(lang or "").strip().lower(), 10)
+                    if md5 not in best_rank or rk < best_rank[md5]:
+                        best_rank[md5] = rk
+                        entry["caption"] = cap
+
+        if "kNonStoreEmoticonTable" in tables:
+            for md5_val, caption, pid, aes_key, thumb_url, cdn_url, encrypt_url in conn.execute(
+                "SELECT md5, caption, product_id, aes_key, thumb_url, cdn_url, encrypt_url FROM kNonStoreEmoticonTable"
+            ):
+                md5 = str(md5_val or "").strip().lower()
+                if not md5:
+                    continue
+                entry = index.setdefault(md5, {})
+                if caption and "caption" not in entry:
+                    entry["caption"] = str(caption).strip()
+                if pid and str(pid) in packages and "package" not in entry:
+                    entry["package"] = packages[str(pid)]
+                for k, v in (("aeskey", aes_key), ("thumburl", thumb_url), ("cdnurl", cdn_url), ("encrypturl", encrypt_url)):
+                    if v and k not in entry:
+                        entry[k] = str(v).strip()
+    finally:
+        conn.close()
+    return index
+
+
+STICKER_EXTS = ("gif", "png", "jpg", "webp")
+
+
+def _find_cached_sticker(out_dir: Path, md5: str) -> Path | None:
+    for ext in STICKER_EXTS:
+        cand = out_dir / f"{md5}.{ext}"
+        if cand.is_file() and cand.stat().st_size > 0:
+            return cand
+    return None
+
+
+def _fetch_url_bytes(url: str, timeout: float = 6.0) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "MicroMessenger Client"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _decrypt_encrypted_sticker(data: bytes, aes_key_hex: str) -> bytes:
+    key = bytes.fromhex(aes_key_hex)
+    if len(key) != 16 or not data or len(data) % 16 != 0:
+        raise ValueError("无效的加密表情包数据或密钥")
+    plain = AES.new(key, AES.MODE_CBC, key).decrypt(data)
+    try:
+        return Padding.unpad(plain, AES.block_size)
+    except ValueError:
+        return plain
+
+
+def _is_network_unreachable(exc: BaseException) -> bool:
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, (socket.gaierror, TimeoutError, ConnectionRefusedError, OSError)):
+            return True
+    if isinstance(exc, (socket.gaierror, TimeoutError, OSError)):
+        return True
+    return False
+
+
+def _resolve_one_sticker(
+    meta: dict[str, str],
+    out_dir: Path,
+    *,
+    download: bool,
+    timeout: float = 6.0,
+) -> tuple[dict[str, object], bool]:
+    """Resolve one sticker from cache or CDN/encrypted URL. Returns (sticker_info, network_down)."""
+    md5 = meta.get("md5", "")
+    base_info: dict[str, object] = {}
+    if md5:
+        base_info["md5"] = md5
+    caption = meta.get("caption") or meta.get("desc") or meta.get("attachedtext") or ""
+    if caption:
+        base_info["caption"] = caption
+    if meta.get("package"):
+        base_info["package"] = meta["package"]
+
+    if not md5:
+        return {**base_info, "status": "no_url"}, False
+
+    cached = _find_cached_sticker(out_dir, md5)
+    if cached is not None:
+        return {
+            **base_info,
+            "status": "ok",
+            "path": str(cached),
+            "ext": cached.suffix.lstrip("."),
+            "bytes": cached.stat().st_size,
+            "cached": True,
+        }, False
+
+    if not download:
+        return {**base_info, "status": "not_downloaded"}, False
+
+    candidates: list[tuple[str, str]] = []
+    if meta.get("cdnurl"):
+        candidates.append(("cdn", meta["cdnurl"]))
+    if meta.get("encrypturl") and meta.get("aeskey"):
+        candidates.append(("encrypt", meta["encrypturl"]))
+    if meta.get("thumburl"):
+        candidates.append(("thumb", meta["thumburl"]))
+    if not candidates:
+        return {**base_info, "status": "no_url"}, False
+
+    last_err = ""
+    net_down = False
+    for kind, url in candidates:
+        try:
+            raw = _fetch_url_bytes(url, timeout=timeout)
+            if kind == "encrypt":
+                raw = _decrypt_encrypted_sticker(raw, meta["aeskey"])
+            ext = detect_image_ext(raw[:16])
+            if ext not in STICKER_EXTS:
+                last_err = f"unsupported format: {ext}"
+                continue
+            out_file = out_dir / f"{md5}.{ext}"
+            out_file.write_bytes(raw)
+            out_file.chmod(0o600)
+            return {
+                **base_info,
+                "status": "ok",
+                "path": str(out_file),
+                "ext": ext,
+                "bytes": len(raw),
+                "cached": False,
+                "source": kind,
+            }, False
+        except Exception as exc:
+            last_err = str(exc)
+            if _is_network_unreachable(exc):
+                net_down = True
+                break
+
+    return {**base_info, "status": "download_failed", "error": last_err}, net_down
+
+
+def _bind_message_stickers(
+    db_dir: Path,
+    enc_keys: dict[str, bytes],
+    cache_dir: Path,
+    messages: list[dict[str, object]],
+    limit: int = -1,
+    *,
+    download: bool = True,
+    out_dir_opt: str | None = None,
+) -> list[dict[str, object]]:
+    """Bind each [表情包] message to its local emoticon caption and cached/downloaded sticker image.
+
+    limit < 0: resolve all [表情包] messages; limit == 0: skip; limit > 0: resolve latest K [表情包] messages.
+    """
+    sticker_msgs = [m for m in messages if m.get("type") == 47]
+    raw_metas: dict[int, dict[str, str]] = {}
+    for m in sticker_msgs:
+        meta = m.pop("_sticker_meta", None)
+        if isinstance(meta, dict):
+            raw_metas[id(m)] = meta
+
+    if limit == 0 or not sticker_msgs:
+        return []
+
+    targets = sticker_msgs[-limit:] if limit > 0 else sticker_msgs
+    emoticon_idx = _load_emoticon_index(db_dir, enc_keys, cache_dir)
+    out_dir = Path(out_dir_opt) if out_dir_opt else (cache_dir / "stickers")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.chmod(0o700)
+
+    resolved: list[dict[str, object]] = []
+    network_down = False
+    for msg in targets:
+        meta = dict(raw_metas.get(id(msg), {}))
+        md5 = meta.get("md5") or str(msg.get("sticker_md5") or "")
+        if md5:
+            meta["md5"] = md5.lower()
+            db_entry = emoticon_idx.get(meta["md5"])
+            if db_entry:
+                for k, v in db_entry.items():
+                    meta.setdefault(k, v)
+
+        info, net_err = _resolve_one_sticker(meta, out_dir, download=download and not network_down)
+        if net_err:
+            network_down = True
+        msg["sticker"] = info
+        if info.get("status") == "ok":
+            resolved.append(info)
+    return resolved
+
+
 def _format_msg_line(msg: dict[str, object]) -> str:
     line = f"[{msg['time']}] {msg['sender']}: {msg['text']}"
     img = msg.get("image")
@@ -1046,6 +1311,20 @@ def _format_msg_line(msg: dict[str, object]) -> str:
             line += " (非V2格式未解密)"
         elif st == "no_key":
             line += " (缺少 image_key.json 未解密)"
+    stk = msg.get("sticker")
+    if isinstance(stk, dict):
+        cap = stk.get("caption")
+        if cap:
+            line += f" [{cap}]"
+        st = stk.get("status")
+        if st == "ok":
+            line += f" -> {stk['path']} ({stk['ext']}, {stk['bytes']} bytes)"
+        elif st == "download_failed":
+            line += " (表情包下载失败，可能无网络)"
+        elif st == "not_downloaded":
+            line += " (表情包未下载)"
+        elif st == "no_url":
+            line += " (无表情包下载链接)"
     return line
 
 
@@ -1104,16 +1383,22 @@ def cmd_messages(args: argparse.Namespace) -> None:
     contacts = load_contacts(cont_db)
     contact = resolve_contact(args.query, contacts)
     since_ts = parse_since_ts(args.since, None)
-    collected = _fetch_messages(db_dir, my_wxid, enc_keys, args.cache_dir, contacts, contact, args.limit, since_ts)
+    want_stickers = bool(args.attachments and args.stickers != 0)
+    collected = _fetch_messages(
+        db_dir, my_wxid, enc_keys, args.cache_dir, contacts, contact, args.limit, since_ts,
+        include_sticker_meta=want_stickers,
+    )
     files = _fetch_files(db_dir, account_dir, enc_keys, args.cache_dir, contact, args.limit) if args.attachments else []
     images = []
+    stickers = []
     media = []
     if args.attachments:
         images = _bind_message_images(account_dir, args.cache_dir, args.image_key, str(contact["username"]), collected, args.images)
+        stickers = _bind_message_stickers(db_dir, enc_keys, args.cache_dir, collected, args.stickers)
         media = _list_local_media(account_dir, str(contact["username"]), args.images if args.images > 0 else 5)
 
     if args.json:
-        print(json.dumps({"contact": contact, "messages": collected, "attachments": {"files": files, "images": images, "media": media}}, ensure_ascii=False, indent=2))
+        print(json.dumps({"contact": contact, "messages": collected, "attachments": {"files": files, "images": images, "stickers": stickers, "media": media}}, ensure_ascii=False, indent=2))
         return
 
     print(f"=== {contact['display']} ({contact['username']}) 共 {len(collected)} 条 ===")
@@ -1149,13 +1434,18 @@ def cmd_context(args: argparse.Namespace) -> None:
     since_ts = parse_since_ts(args.since, None)
     results = []
     for contact in targets:
-        collected = _fetch_messages(db_dir, my_wxid, enc_keys, args.cache_dir, contacts, contact, args.limit, since_ts)
+        collected = _fetch_messages(
+            db_dir, my_wxid, enc_keys, args.cache_dir, contacts, contact, args.limit, since_ts,
+            include_sticker_meta=(args.stickers != 0),
+        )
         imgs = _bind_message_images(account_dir, args.cache_dir, args.image_key, str(contact["username"]), collected, args.images)
+        stks = _bind_message_stickers(db_dir, enc_keys, args.cache_dir, collected, args.stickers)
         lbl_names = [labels[lid] for lid in contact.get("label_ids", []) if lid in labels]
         results.append({
             "contact": {**contact, "labels": lbl_names},
             "messages": collected,
             "images": imgs,
+            "stickers": stks,
         })
 
     if args.json:
@@ -1501,6 +1791,46 @@ def cmd_images(args: argparse.Namespace) -> None:
         print(f"[{r['mtime']}] {r['path']} ({r['ext']}, {r['bytes']} bytes, src={r['source']})")
 
 
+def cmd_stickers(args: argparse.Namespace) -> None:
+    db_dir, _, my_wxid, enc_keys = load_keys_config(args.keys)
+    cont_db = decrypt_db_cached(db_dir, "contact/contact.db", get_db_key(enc_keys, "contact/contact.db"), args.cache_dir)
+    contacts = load_contacts(cont_db)
+    contact = resolve_contact(args.query, contacts)
+    since_ts = parse_since_ts(args.since, None)
+    # Scan recent messages (0 = unlimited when filtering by --since, else generous window)
+    scan_limit = 0 if since_ts > 0 else max(args.limit * 20, 200)
+    msgs = _fetch_messages(
+        db_dir, my_wxid, enc_keys, args.cache_dir, contacts, contact, scan_limit, since_ts,
+        include_sticker_meta=True,
+    )
+    sticker_msgs = [m for m in msgs if m.get("type") == 47]
+    if args.limit > 0:
+        sticker_msgs = sticker_msgs[-args.limit:]
+    _bind_message_stickers(
+        db_dir, enc_keys, args.cache_dir, sticker_msgs, -1,
+        download=not args.no_download, out_dir_opt=args.out_dir,
+    )
+
+    items = []
+    for m in sticker_msgs:
+        stk = dict(m.get("sticker") or {})
+        items.append({
+            "local_id": m["local_id"],
+            "time": m["time"],
+            "sender": m["sender"],
+            "is_me": m["is_me"],
+            **stk,
+        })
+
+    if args.json:
+        print(json.dumps({"contact": contact, "stickers": items}, ensure_ascii=False, indent=2))
+        return
+
+    print(f"=== {contact['display']} ({contact['username']}) 最近 {len(items)} 个表情包 ===")
+    for m in sticker_msgs:
+        print(_format_msg_line(m))
+
+
 NEW_FRIEND_MARKERS = ("刚刚把你添加到通讯录", "以上是打招呼的消息", "你已添加了")
 
 
@@ -1570,7 +1900,10 @@ def cmd_inbox(args: argparse.Namespace) -> None:
             else:
                 continue
 
-        msgs = _fetch_messages(db_dir, my_wxid, enc_keys, args.cache_dir, contacts, c, args.messages, 0)
+        msgs = _fetch_messages(
+            db_dir, my_wxid, enc_keys, args.cache_dir, contacts, c, args.messages, 0,
+            include_sticker_meta=(args.stickers != 0),
+        )
         if reason == "new_candidate":
             is_new = any(any(m in str(msg["text"]) for m in NEW_FRIEND_MARKERS) for msg in msgs)
             if not is_new:
@@ -1590,6 +1923,7 @@ def cmd_inbox(args: argparse.Namespace) -> None:
             continue
 
         imgs = _bind_message_images(account_dir, args.cache_dir, args.image_key, u, msgs, args.images)
+        stks = _bind_message_stickers(db_dir, enc_keys, args.cache_dir, msgs, args.stickers)
         lbl_names = [labels[lid] for lid in lids if lid in labels]
         matched_items.append({
             "username": u,
@@ -1602,6 +1936,7 @@ def cmd_inbox(args: argparse.Namespace) -> None:
             "time": s["time"],
             "messages": msgs,
             "images": imgs,
+            "stickers": stks,
         })
 
     if args.json:
@@ -1662,6 +1997,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ctx.add_argument("--include-groups", action="store_true", help="配合 --latest 时包含群聊")
     p_ctx.add_argument("--limit", type=int, default=20, help="返回最近 N 条消息（默认 20，0 表示不限）")
     p_ctx.add_argument("--images", type=int, default=-1, help="精确解密消息中关联的本地图片（默认 -1 表示全部，0 表示不解图，正数表示最多最近 K 张）")
+    p_ctx.add_argument("--stickers", type=int, default=-1, help="解析并缓存/下载消息中的表情包（默认 -1 表示全部，0 表示不解析，正数表示最多最近 K 个）")
     p_ctx.add_argument("--since", help="起始日期 YYYY-MM-DD（含）")
     p_ctx.add_argument("--json", action="store_true", help="输出 JSON")
     p_ctx.set_defaults(func=cmd_context)
@@ -1690,6 +2026,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_msg.add_argument("--since", help="起始日期 YYYY-MM-DD（含）")
     p_msg.add_argument("--json", action="store_true", help="输出 JSON")
     p_msg.add_argument("--images", type=int, default=-1, help="精确解密消息中关联的本地图片（默认 -1 表示全部，0 表示不解图，正数表示最多最近 K 张）")
+    p_msg.add_argument("--stickers", type=int, default=-1, help="解析并缓存/下载消息中的表情包（默认 -1 表示全部，0 表示不解析，正数表示最多最近 K 个）")
     p_msg.add_argument("--no-attachments", "--text-only", dest="attachments", action="store_false", help="只输出纯文本消息，不附带本地附件")
     p_msg.set_defaults(attachments=True)
     p_msg.set_defaults(func=cmd_messages)
@@ -1728,6 +2065,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_img.add_argument("--json", action="store_true", help="输出 JSON")
     p_img.set_defaults(func=cmd_images)
 
+    p_stk = sub.add_parser("stickers", help="查看并下载指定联系人/群聊最近的表情包贴图")
+    p_stk.add_argument("query", help="联系人备注、昵称或 username")
+    p_stk.add_argument("--limit", type=int, default=5, help="查看最近 N 个表情包（默认 5，0 表示不限）")
+    p_stk.add_argument("--since", help="起始日期 YYYY-MM-DD（含）")
+    p_stk.add_argument("--out-dir", help="可选输出目录（默认写入临时缓存目录 stickers/）")
+    p_stk.add_argument("--no-download", action="store_true", help="仅查本地缓存与 emoticon.db 释义，不联网下载")
+    p_stk.add_argument("--json", action="store_true", help="输出 JSON")
+    p_stk.set_defaults(func=cmd_stickers)
+
     p_files = sub.add_parser("files", help="定位指定联系人收到的本地文件附件")
     p_files.add_argument("query", help="联系人备注、昵称或 username")
     p_files.add_argument("--limit", type=int, default=20, help="返回最近 N 个文件（默认 20，0 表示不限）")
@@ -1743,6 +2089,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inbox.add_argument("--since", help="起始时间点（优先于 --minutes/--days，支持 HH:MM、YYYY-MM-DD 或 YYYY-MM-DD HH:MM[:SS]）")
     p_inbox.add_argument("--messages", type=int, default=10, help="每个会话附带最近 M 条消息（默认 10）")
     p_inbox.add_argument("--images", type=int, default=-1, help="精确解密消息中关联的本地图片（默认 -1 表示全部，0 表示不解图，正数表示最多最近 K 张）")
+    p_inbox.add_argument("--stickers", type=int, default=-1, help="解析并缓存/下载消息中的表情包（默认 -1 表示全部，0 表示不解析，正数表示最多最近 K 个）")
     p_inbox.add_argument("--all", action="store_true", help="输出范围内全部匹配会话（默认仅输出未读或已读未回）")
     p_inbox.add_argument("--json", action="store_true", help="输出 JSON")
     p_inbox.set_defaults(func=cmd_inbox)
