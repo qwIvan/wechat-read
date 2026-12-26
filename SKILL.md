@@ -176,3 +176,4 @@ python3 scripts/wechat_read.py cleanup
 - **匹配到多个联系人/群聊**：先运行 `contacts --query <关键词>` 或 `contacts --groups --query <关键词>` 获取唯一 `username`（如 `1234567890@chatroom`），再传给 `messages` / `images` / `export --target`。
 - **群消息发送人显示 `wxid_xxx`**：脚本已自动剥离群聊非本人消息的 `wxid:\n` 前缀；若仍显示 `wxid_xxx`，说明该群成员不在通讯录缓存中，属正常现象。
 - **图片附件与消息对齐**：`messages` / `context` / `inbox` 已通过 `packed_info_data` 哈希将每条 `[图片]` 消息与本地解密图片精确绑定并内联输出路径；若标注 `(本地未落盘)` 说明原图尚未下载到本地，标注 `(缺少 image_key.json 未解密)` 说明尚未配置图片密钥，标注 `(非V2格式未解密)` 说明非 V2 加密格式。
+- **链接卡片与视频号解析**：`messages` / `context` / `inbox` / `search` / `export` 会自动提取公众号/网页卡片（如 `sub=5`）中的真实 `<url>`（反转义 HTML 实体并剥离 CDATA，内联输出为 `标题 | URL`，并在 `--json`/JSONL 中附带 `url` 字段）；对视频号卡片（`sub=51`）自动解析 `<finderFeed>` 作者与文案输出为 `[视频号] 作者: 文案`，过滤微信占位升级链接。

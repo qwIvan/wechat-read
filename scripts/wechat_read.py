@@ -17,6 +17,7 @@ import argparse
 import datetime
 import hashlib
 import hmac
+import html
 import json
 import os
 import re
@@ -458,6 +459,34 @@ def decompress_content(blob: object, ct: int) -> str:
     return str(blob)
 
 
+_UPGRADE_PLACEHOLDER_URL = "support.weixin.qq.com/security/readtemplate?t=w_security_center_website/upgrade"
+
+
+def _extract_xml_tag(xml_text: str, tag: str) -> str:
+    m = re.search(rf"<{tag}>(.*?)</{tag}>", xml_text, re.S)
+    if not m:
+        return ""
+    val = m.group(1).strip()
+    if val.startswith("<![CDATA[") and val.endswith("]]>"):
+        val = val[9:-3].strip()
+    return html.unescape(val).strip()
+
+
+def _parse_appmsg_meta(text: str, t_high: int) -> dict[str, str]:
+    title = _extract_xml_tag(text, "title")
+    url = _extract_xml_tag(text, "url")
+    if _UPGRADE_PLACEHOLDER_URL in url or not url.startswith(("http://", "https://")):
+        url = ""
+    meta: dict[str, str] = {"title": title, "url": url}
+    if t_high == 51:
+        m_feed = re.search(r"<finderFeed>(.*?)</finderFeed>", text, re.S)
+        if m_feed:
+            feed_xml = m_feed.group(1)
+            meta["finder_nickname"] = _extract_xml_tag(feed_xml, "nickname")
+            meta["finder_desc"] = re.sub(r"\s+", " ", _extract_xml_tag(feed_xml, "desc")).strip()
+    return meta
+
+
 def format_message(ltype: int, text: str) -> str:
     t_low, t_high = ltype & 0xFFFFFFFF, ltype >> 32
     if t_low == 1:
@@ -469,8 +498,16 @@ def format_message(ltype: int, text: str) -> str:
         ref = m_ref.group(1).strip()[:80] if m_ref else ""
         return f"[引用: {ref}] {body}" if ref else f"[引用回复] {body}"
     if t_low == 49:
-        m_title = re.search(r"<title>(.*?)</title>", text, re.S)
-        title = m_title.group(1).strip()[:120] if m_title else text[:120]
+        meta = _parse_appmsg_meta(text, t_high)
+        if t_high == 51 and (meta.get("finder_nickname") or meta.get("finder_desc")):
+            nick = meta.get("finder_nickname", "")
+            desc = meta.get("finder_desc", "")[:160]
+            if nick and desc:
+                return f"[视频号] {nick}: {desc}"
+            return f"[视频号] {nick or desc}"
+        title = (meta["title"] if meta["title"] else text)[:120]
+        if meta["url"]:
+            return f"[卡片/文件 sub={t_high}] {title} | {meta['url']}"
         return f"[卡片/文件 sub={t_high}] {title}"
     if t_low == 10000:
         return f"[系统] {text[:160]}"
@@ -845,6 +882,10 @@ def _fetch_messages(
                     msg_item["sticker_md5"] = s_meta["md5"]
                 if include_sticker_meta and s_meta:
                     msg_item["_sticker_meta"] = s_meta
+            elif (ltype & 0xFFFFFFFF) == 49 and (ltype >> 32) != 57:
+                app_meta = _parse_appmsg_meta(txt, ltype >> 32)
+                if app_meta.get("url"):
+                    msg_item["url"] = app_meta["url"]
             collected.append(msg_item)
         if limit > 0 and len(collected) >= limit:
             break
@@ -1576,7 +1617,7 @@ def cmd_export(args: argparse.Namespace) -> None:
                         str(contacts[sender_u]["display"]) if sender_u in contacts else (sender_u or str(c["display"]))
                     )
                     txt = strip_group_sender_prefix(is_group, is_me, sender_u, decompress_content(content, ct))
-                    bucket.append({
+                    rec_item: dict[str, object] = {
                         "local_id": lid,
                         "timestamp": ts,
                         "time": datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S"),
@@ -1585,7 +1626,12 @@ def cmd_export(args: argparse.Namespace) -> None:
                         "is_me": is_me,
                         "type": ltype & 0xFFFFFFFF,
                         "text": format_message(ltype, txt),
-                    })
+                    }
+                    if (ltype & 0xFFFFFFFF) == 49 and (ltype >> 32) != 57:
+                        app_meta = _parse_appmsg_meta(txt, ltype >> 32)
+                        if app_meta.get("url"):
+                            rec_item["url"] = app_meta["url"]
+                    bucket.append(rec_item)
         finally:
             conn.close()
 
@@ -1713,7 +1759,7 @@ def cmd_search(args: argparse.Namespace) -> None:
                         str(contacts[sender_u]["display"]) if sender_u in contacts else (sender_u or str(c["display"]))
                     )
                     txt = strip_group_sender_prefix(is_group, is_me, sender_u, decompress_content(content, ct))
-                    bucket.append({
+                    hit_item: dict[str, object] = {
                         "local_id": lid,
                         "timestamp": ts,
                         "time": datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S"),
@@ -1721,7 +1767,12 @@ def cmd_search(args: argparse.Namespace) -> None:
                         "is_me": is_me,
                         "type": ltype & 0xFFFFFFFF,
                         "text": format_message(ltype, txt),
-                    })
+                    }
+                    if (ltype & 0xFFFFFFFF) == 49 and (ltype >> 32) != 57:
+                        app_meta = _parse_appmsg_meta(txt, ltype >> 32)
+                        if app_meta.get("url"):
+                            hit_item["url"] = app_meta["url"]
+                    bucket.append(hit_item)
         finally:
             conn.close()
 

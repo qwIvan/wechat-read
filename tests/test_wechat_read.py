@@ -72,6 +72,29 @@ def test_format_message_and_strip_prefix() -> None:
     file_xml = "<msg><appmsg><title>report.pdf</title></appmsg></msg>"
     assert wr.format_message((6 << 32) | 49, file_xml) == "[卡片/文件 sub=6] report.pdf"
 
+    article_xml = (
+        "<msg><appmsg><title>测试文章</title>"
+        "<url>https://mp.weixin.qq.com/s?__biz=abc&amp;mid=123#rd</url>"
+        "</appmsg></msg>"
+    )
+    assert (
+        wr.format_message((5 << 32) | 49, article_xml)
+        == "[卡片/文件 sub=5] 测试文章 | https://mp.weixin.qq.com/s?__biz=abc&mid=123#rd"
+    )
+    assert wr._parse_appmsg_meta(article_xml, 5)["url"] == "https://mp.weixin.qq.com/s?__biz=abc&mid=123#rd"
+
+    cdata_xml = "<msg><appmsg><title><![CDATA[CDATA 标题]]></title><url><![CDATA[https://example.com/a?x=1&y=2]]></url></appmsg></msg>"
+    assert wr.format_message((5 << 32) | 49, cdata_xml) == "[卡片/文件 sub=5] CDATA 标题 | https://example.com/a?x=1&y=2"
+
+    finder_xml = (
+        "<msg><appmsg><title>当前版本不支持展示该内容，请升级至最新版本。</title>"
+        "<url>https://support.weixin.qq.com/security/readtemplate?t=w_security_center_website/upgrade</url>"
+        "<finderFeed><nickname>测试号主</nickname><desc>第一行\n第二行</desc></finderFeed>"
+        "</appmsg></msg>"
+    )
+    assert wr.format_message((51 << 32) | 49, finder_xml) == "[视频号] 测试号主: 第一行 第二行"
+    assert wr._parse_appmsg_meta(finder_xml, 51)["url"] == ""
+
     assert wr.strip_group_sender_prefix(True, False, "wxid_abc", "wxid_abc:\nhello") == "hello"
     assert wr.strip_group_sender_prefix(True, True, "wxid_me", "wxid_me:\nhello") == "wxid_me:\nhello"
 
